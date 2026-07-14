@@ -1,0 +1,91 @@
+name: Publish image
+
+# Pushing to a tag publishes that tag. Nothing publishes on a push to main —
+# an image users pull should be the result of a decision, not of a merge.
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+# Naming the image after the repository is what makes GHCR link the package to
+# it automatically, which in turn is what lets the workflow's built-in
+# GITHUB_TOKEN push without any extra secret.
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # The image is built for amd64 and actually exercised — a WebSocket
+  # handshake, not just "the container came up" — before anything is pushed.
+  # Publishing an image that boots but refuses every connection would look
+  # exactly like a healthy release right up until a user tried to use it.
+  test:
+    name: Build and smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (amd64, loaded locally)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: hubdev-reverb:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh hubdev-reverb:ci
+
+  publish:
+    name: Publish to GHCR
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Registers the QEMU binfmt handlers that let this amd64 runner produce
+      # an arm64 image. Not optional: Apple Silicon is most of the Mac install
+      # base, and an amd64-only image would land them in slow, flaky emulation.
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          # No `latest`. HubDev pins an exact tag in its service catalog, so a
+          # rolling tag would buy nothing and cost the ability to roll back: a
+          # bad push to `latest` reaches every user at once, with no previous
+          # tag for them to fall back to.
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=${{ github.sha }},enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Build and push (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
